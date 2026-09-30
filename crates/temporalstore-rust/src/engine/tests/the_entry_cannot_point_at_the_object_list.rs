@@ -76,10 +76,12 @@
 //! or `blocks_mut_unaccounted` closures where the node is MUTABLY borrowed. Those counts are stated
 //! as a dated measurement, not as a list this module maintains.
 //!
-//! NO PRODUCT CODE MOVES HERE, so `SHARD_INDEX_FORMAT_VERSION` stays at 3. The bump to 4 would have
-//! been the first thing step 1b needed -- the entry's stored shape moves -- and #2019's own bump
-//! records the shape of the hazard: an old index decodes CLEANLY because both sides of the
-//! generation check come off the wire, and the disagreement appears later, on a recovery path.
+//! NO PRODUCT CODE MOVES HERE, so this module spends no stamp of its own. 4 IS NOW SPENT, by the
+//! change that shed `object_id` from `BlockAddress`: `generation` became the block id alone, so a
+//! WAL-resident page's generation went from Some(object_id) to None and every ref key it resolves
+//! through moved. A later step needing its own bump takes 5 or above. #2019's bump and that one
+//! share the shape of the hazard: an old index decodes CLEANLY because both sides of the generation
+//! check come off the wire, and the disagreement appears later, on a recovery path.
 #![allow(clippy::all)]
 use super::*;
 use std::collections::BTreeSet;
@@ -447,7 +449,7 @@ fn the_object_list_holds_ids_and_the_entry_already_answers_the_id_without_one() 
             }
             pages_seen += 1;
             // What the entry can answer WITHOUT an ordinal, from the address alone.
-            let from_address = page.object_id();
+            let from_address = page.object_id(1);
             let recomputed = stable_block_object_id(1, page.model_id.as_str(), &page.object_key);
             if from_address == recomputed {
                 id_already_answered += 1;

@@ -1600,9 +1600,83 @@ fn a_store_stamped_with_the_wrong_struct_version_is_refused_before_it_is_decoded
     // --- The other stamp, stated rather than assumed: the in-payload field is NOT what refuses
     // at this layer. `load_index_inner` is. Saying so here keeps the two from being confused. ---
     assert_eq!(
-        3, SHARD_INDEX_FORMAT_VERSION,
-         "the struct version moved; the refusal messages pinned above quote it. Moved 2 -> 3 when the object id stopped folding the component in: the stored `oi` keeps its type, so an old index decodes cleanly and serves a recomputed id that disagrees with its own `object_index`. The pinned assertions above resolve the constant symbolically, so they followed it -- this literal is the tripwire that made someone come and check that they did"
+        4, SHARD_INDEX_FORMAT_VERSION,
+         "the struct version moved; the refusal messages pinned above quote it. Moved 2 -> 3 when the object id stopped folding the component in, and 3 -> 4 when `object_id` left `BlockAddress` entirely -- `generation` is the block id alone now, so a WAL-resident page's generation went from Some(object_id) to None and every ref key it resolves through moves. Both bumps share one shape: the stored row decodes cleanly because both sides of the generation cross-check come off the wire, and the disagreement appears later on a recovery path. The pinned assertions above resolve the constant symbolically, so they followed it -- this literal is the tripwire that made someone come and check that they did"
     );
+    // --- AND THE REFUSAL IS COUNTED APART FROM AN ABSENCE, which is the whole reason the counters
+    //     exist: `load_index_inner` answers `Ok(None)` for stale, undecodable and absent alike, so
+    //     without them a stamp bump is invisible from outside. ---
+    {
+        use crate::engine::{index_load_stamp_counts, reset_index_load_stamp_counts};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = crate::engine::TemporalEngine::with_local_dirs(
+            1024,
+            dir.path().join("cache"),
+            dir.path().join("pages"),
+            dir.path().join("indexes"),
+        );
+
+        // ABSENT: no base index has ever been written for this shard.
+        reset_index_load_stamp_counts();
+        engine.load_shard(7);
+        let (stale_n, decode_n, absent_n, accepted_n) = index_load_stamp_counts();
+        println!(
+            "  absent index -> stale {stale_n}, decode {decode_n}, absent {absent_n}, accepted {accepted_n}"
+        );
+        assert!(
+            absent_n > 0,
+            "a shard with no base index must count as ABSENT; got stale {stale_n} decode              {decode_n} absent {absent_n} accepted {accepted_n}"
+        );
+        assert_eq!(
+            0, stale_n,
+            "an absent index must NOT be counted as a stale-stamp refusal, or the two cannot be              told apart and the counters say nothing"
+        );
+
+        // STALE: a base index written under an older stamp.
+        engine.execute(crate::types::ExecuteRequest {
+            shard_id: 7,
+            command: crate::types::Command::StringSet {
+                key: "stamped".to_string(),
+                value: b"v".to_vec(),
+            },
+        });
+        engine.flush_shard_index(7);
+        // THROUGH THE FUNNEL, not as JSON. A base index is zstd inside a container with magic
+        // bytes, so `serde_json::from_slice` on the file does not parse it -- which is how the first
+        // version of this test failed.
+        let path = dir.path().join("indexes").join("shard-7.index.json");
+        let bytes = std::fs::read(&path).expect("a flushed base index exists");
+        let mut restored = decode_index_bytes(&bytes).expect("the base index decodes");
+        assert_eq!(
+            restored.index_format_version, SHARD_INDEX_FORMAT_VERSION,
+            "denominator: the index just written must carry the CURRENT stamp, or staling it below              changes nothing"
+        );
+        restored.index_format_version = SHARD_INDEX_FORMAT_VERSION - 1;
+        std::fs::write(&path, crate::engine::encode_index_bytes(&restored)).expect("write");
+
+        reset_index_load_stamp_counts();
+        let reloaded = crate::engine::TemporalEngine::with_local_dirs(
+            1024,
+            dir.path().join("cache"),
+            dir.path().join("pages"),
+            dir.path().join("indexes"),
+        );
+        reloaded.load_shard(7);
+        let (stale_n, decode_n, absent_n, accepted_n) = index_load_stamp_counts();
+        println!(
+            "  stale stamp  -> stale {stale_n}, decode {decode_n}, absent {absent_n}, accepted {accepted_n}"
+        );
+        assert!(
+            stale_n > 0,
+            "an index stamped {} against a current {SHARD_INDEX_FORMAT_VERSION} must be counted as              a STALE-STAMP refusal; got stale {stale_n} decode {decode_n} absent {absent_n}              accepted {accepted_n}",
+            SHARD_INDEX_FORMAT_VERSION - 1
+        );
+        assert_eq!(
+            0, absent_n,
+            "a stale index is not an absent one; if both counters move, a bump is still invisible"
+        );
+    }
+
     let mut stale = shard.clone();
     stale.index_format_version = 0;
     let stale_json = serde_json::to_vec(&stale).expect("a shard serializes as JSON");

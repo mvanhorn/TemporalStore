@@ -676,7 +676,7 @@ pub struct IndexItem {
 /// the six bytes of payload that left round to one whole word -- the same step, and the same reason,
 /// as in the page entry. 168, not 176, since that address merged its slab id and its offset into one
 /// word; 176, not 184, since it shed its derived `generation` before that.
-const _: () = assert!(std::mem::size_of::<IndexItem>() == 160);
+const _: () = assert!(std::mem::size_of::<IndexItem>() == 152);
 
 /// A field whose value is its default says nothing, and every field here carries
 /// `#[serde(default)]` -- so a reader that meets an absent one fills in the same value it would
@@ -825,17 +825,13 @@ impl IndexItem {
         )
     }
 
-    fn strip_address_repeats(&mut self) {
-        let object_id = self.object_id;
-        if let Some(address) = self.address.as_mut() {
-            if address.object_id() == Some(object_id) {
-                address.set_object_id(None);
-            }
-        }
-        // THE ROUTING BUCKET IS NO LONGER A REPEAT TO STRIP. An address does not hold one, so the
-        // item's own `routing_bucket` is the only copy on the wire -- which is what this stripping
-        // was arranging for in the first place.
-    }
+    /// NOTHING LEFT TO STRIP, and the function stays as the place that says so.
+    ///
+    /// It stripped two repeats. The routing bucket went when an address stopped holding one; the
+    /// object id went the same way. An address now carries neither, so the item's own fields are
+    /// the only copy on the wire -- which is the state this stripping existed to arrange.
+    /// `derived_object_id` is how a reader gets the id back from the terms.
+    fn strip_address_repeats(&mut self) {}
 
     /// Put back what the writer left out, from the fields that carry it.
     ///
@@ -843,11 +839,7 @@ impl IndexItem {
     /// before that stripping still carries both, and this leaves those alone: it fills only what is
     /// absent.
     fn restore_address_repeats(&mut self) {
-        let object_id = self.object_id;
-        if let Some(address) = self.address.as_mut() {
-            if address.object_id().is_none() {
-                address.set_object_id(Some(object_id));
-            }
+        if self.address.as_mut().is_some() {
         }
         // The routing bucket is not restored onto the address because the address has nowhere to
         // put it. The item's `routing_bucket` field is what every reader of this item uses.
@@ -6795,13 +6787,13 @@ mod tests {
             back.restore_address_repeats();
 
             match label {
-                // An address that never carried an object id gains the item's, which is the same
-                // answer the WAL gives and is what the index means by a page of this object. The
-                // ROUTING BUCKET is not restored: an address has nowhere to put one, and the item's
-                // own `routing_bucket` field is what every reader of this item uses.
+                // NEITHER IS RESTORED ANY MORE, and there is nothing left to restore: an address
+                // has nowhere to put a routing bucket and nowhere to put an object id. The item's
+                // own fields are the only copy on the wire, which is what the stripping was
+                // arranging for, and `derived_object_id` turns the terms back into the id.
                 "address holds neither" => {
-                    let addr = back.address.as_ref().expect("address survives");
-                    assert_eq!(addr.object_id(), Some(object_id), "{label}");
+                    assert!(back.address.is_some(), "{label}: address survives");
+                    assert_eq!(back.object_id, object_id, "{label}: the item carries the id");
                     assert_eq!(back.routing_bucket, bucket, "{label}");
                 }
                 _ => assert_eq!(back, original, "{label} did not round-trip"),

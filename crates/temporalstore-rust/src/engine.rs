@@ -2409,7 +2409,64 @@ pub(crate) fn eager_cache_warm_on_load() -> bool {
 ///
 /// A stale stamp is treated as an ABSENT index and the caller replays the log, which rebuilds
 /// every id under one rule. Slower and correct, which is the trade this stamp exists to make.
-pub(super) const SHARD_INDEX_FORMAT_VERSION: u32 = 3;
+///
+/// 3 -> 4 WHEN `object_id` LEFT `BlockAddress`, and the hazard has the same shape as 2 -> 3: the
+/// decode cannot see the disagreement. `generation` was `block_id.or(object_id)` and is the block id
+/// alone now. For a BLOCK-RESIDENT page that is the value it always was. For a WAL-RESIDENT page --
+/// where the block id is absent -- the generation WAS the object id and is now `None`, and
+/// `state::block_index_handle` hashes the generation while `state::block_index_written_key` renders
+/// it into the ref key already on disk. So every WAL-resident ref moves.
+///
+/// AND AN OLD ROW PASSES THE CROSS-CHECK ON ITS WAY IN, which is why nothing downstream catches it.
+/// `BlockAddress::try_from` compares a stored `g` against `block_id.or(object_id)` and BOTH sides
+/// come off the wire, so `{oi: 42, block_id: None, g: 42}` agrees with itself and is admitted. It
+/// then builds an address whose `ADDRESS_HAS_GENERATION` bit is SET while `generation()` answers
+/// `None` -- presence recorded, value absent -- and the consequence appears later, on a recovery
+/// path. Refusing the load is the only point at which that is visible at all.
+pub(super) const SHARD_INDEX_FORMAT_VERSION: u32 = 4;
+
+/// WHY A REFUSAL IS COUNTED AND NOT SIMPLY TAKEN.
+///
+/// `persistence::load_index_inner` refuses a stale index with `return Ok(None)` -- the SAME value it
+/// returns for an index that is absent and for one that will not decode. That is deliberate: all
+/// three mean "replay the log". It also makes a stamp bump INVISIBLE. A deployment that has just
+/// started refusing every base index and replaying every shard looks, from outside, exactly like one
+/// that never had a base index to begin with, and the only symptom is that loads got slower.
+///
+/// So the three reasons are counted apart. A bump is the one change that is expected to move
+/// `STALE_STAMP` sharply and then have it fall back to zero as shards are rewritten; a bump that
+/// moves it and never stops is a store that cannot rewrite its own index.
+///
+/// Named `index_load_stamp_counts` deliberately: the container-page work is landing
+/// `index_load_path_counts` on its own branch for the same reason, and two differently named sets
+/// merge where two spellings of one name collide.
+pub static INDEX_LOAD_STALE_STAMP_REFUSALS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub static INDEX_LOAD_DECODE_REFUSALS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub static INDEX_LOAD_BASE_ABSENT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub static INDEX_LOAD_BASE_ACCEPTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// `(stale_stamp, decode_refused, base_absent, base_accepted)`.
+pub fn index_load_stamp_counts() -> (u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        INDEX_LOAD_STALE_STAMP_REFUSALS.load(Relaxed),
+        INDEX_LOAD_DECODE_REFUSALS.load(Relaxed),
+        INDEX_LOAD_BASE_ABSENT.load(Relaxed),
+        INDEX_LOAD_BASE_ACCEPTED.load(Relaxed),
+    )
+}
+
+pub fn reset_index_load_stamp_counts() {
+    use std::sync::atomic::Ordering::Relaxed;
+    INDEX_LOAD_STALE_STAMP_REFUSALS.store(0, Relaxed);
+    INDEX_LOAD_DECODE_REFUSALS.store(0, Relaxed);
+    INDEX_LOAD_BASE_ABSENT.store(0, Relaxed);
+    INDEX_LOAD_BASE_ACCEPTED.store(0, Relaxed);
+}
 
 /// Serialize a shard index, stamping the current format version.
 ///
@@ -3105,9 +3162,7 @@ fn collect_upsert_index_items(
         let Some(address) = address else { continue };
         let routing_bucket =
             block_routing_bucket(object_key, start_routing_bucket, end_routing_bucket);
-        let object_id = address.object_id().unwrap_or_else(|| {
-            stable_block_object_id(shard_id, kind, object_key)
-        });
+        let object_id = stable_block_object_id(shard_id, kind, object_key);
         let block_ref_key = format!(
             "{}:{}:{}:{}:{}:{}:{}:{}",
             kind,
@@ -3183,6 +3238,12 @@ fn collect_command_index_items_for(
     if keys.is_empty() {
         return Vec::new();
     }
+    // NO SHARD, NO ITEMS. Each item states an object id derived from (shard, kind, key). A state
+    // that never entered the engine has no shard to derive with and also no blocks to state, so an
+    // empty list is the truthful answer rather than a list of ids belonging to shard zero.
+    let Some(shard_id) = shard.shard_id() else {
+        return Vec::new();
+    };
     let buckets: BTreeSet<u32> = keys
         .iter()
         .map(|key| block_routing_bucket(key, start_routing_bucket, end_routing_bucket))
@@ -3208,7 +3269,7 @@ fn collect_command_index_items_for(
                 object_key: page.object_key.clone().to_string(),
                 model_id: page.model_id.clone().to_string(),
                 component: page.component.clone().map(|value| value.to_string()),
-                object_id: page.object_id(),
+                object_id: page.object_id(shard_id),
                 block_id: page.address.block_id().unwrap_or(0),
                 address: Some(page.address.clone()),
                 size: page.address.length(),
@@ -3913,12 +3974,9 @@ fn fold_delta_block_items(
                     &item.model_id,
                 ),
                 component: item.component.clone().map(Arc::from),
-                address: {
-                    // The record carries the id separately; the address holds it now.
-                    let mut address = address;
-                    address.set_object_id(Some(item.object_id));
-                    address
-                },
+                // The record carries the id and the address no longer does, so there is nothing
+                // to copy across: the entry derives the id from its own terms.
+                address,
                 dirty: false,
                 deleted: false,
                 log_backed: item.in_log,
@@ -4686,6 +4744,11 @@ fn delete_record_exact(shard: &mut ShardState, key: &str) -> bool {
 }
 
 fn mark_bucket_index_object_deleted(shard: &mut ShardState, key: &str) -> bool {
+    // NO SHARD, NOTHING TO MARK. The ids this removes are derived from (shard, kind, key), and a
+    // state with no shard id has no bucket index built under one either.
+    let Some(shard_id) = shard.shard_id() else {
+        return false;
+    };
     // A RELEASED bucket holds no block entries, so the walk below finds nothing to remove and the
     // object id would stay claimed until some later reload re-derived the set. Settle it here,
     // while the model map this reads the address out of still holds the block.
@@ -4705,7 +4768,7 @@ fn mark_bucket_index_object_deleted(shard: &mut ShardState, key: &str) -> bool {
         let mut deleted_object_ids = BTreeSet::new();
         bucket.block_index.retain(&mut shard.bucket_index.block_slab_live, |_, page| {
             if &*page.object_key == key {
-                deleted_object_ids.insert(page.object_id());
+                deleted_object_ids.insert(page.object_id(shard_id));
                 removed = true;
                 false
             } else {
@@ -4832,7 +4895,7 @@ fn mark_bucket_index_block_deleted_with(
                 && &*page.object_key == key
                 && page.component.as_deref() == component;
             if matches {
-                deleted_object_ids.insert(page.object_id());
+                deleted_object_ids.insert(page.object_id(shard_id));
                 bucket_removed = true;
                 removed = true;
                 false
@@ -4870,7 +4933,7 @@ fn mark_bucket_index_block_deleted_with(
                 !bucket
                     .block_index
                     .values()
-                    .any(|page| page.object_id() == *object_id)
+                    .any(|page| page.object_id(shard_id) == *object_id)
             });
             bucket.deleted_object_index.extend(deleted_object_ids);
             bucket.set_dirty(true);

@@ -230,14 +230,29 @@ impl TemporalEngine {
                     // Refusing is treated exactly like a corrupt or absent index: the caller
                     // falls back to WAL replay, which rebuilds both maps correctly through
                     // insert_context_event_views. Slower, and correct.
+                    //
+                    // COUNTED, because all three outcomes below return the same `Ok(None)` and a
+                    // caller cannot tell a refusal from an absence. See
+                    // `engine::index_load_stamp_counts`.
                     if shard.index_format_version < super::SHARD_INDEX_FORMAT_VERSION {
+                        super::INDEX_LOAD_STALE_STAMP_REFUSALS
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return Ok(None);
                     }
+                    super::INDEX_LOAD_BASE_ACCEPTED
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     shard
                 }
-                Err(_) => return Ok(None),
+                Err(_) => {
+                    super::INDEX_LOAD_DECODE_REFUSALS
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(None);
+                }
             },
-            Err(_) => ShardState::default(),
+            Err(_) => {
+                super::INDEX_LOAD_BASE_ABSENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ShardState::default()
+            }
         };
         // Thin-layer Sequence fold: a pre-fold on-disk index stored Sequence rows in a
         // separate `sequences` map. Sequence now lives in `features` (same timestamped-KV
